@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: webcraft-importer-api
+    runtime: docker
+    rootDir: webcraft-importer-backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: FRONTEND_ORIGIN
+        value: https://webcraft-pro-cace2.web.app,https://webcraft-pro-cace2.firebaseapp.com,http://localhost:5173
+

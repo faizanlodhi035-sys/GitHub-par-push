@@ -1,0 +1,107 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isSuperAdmin() {
+      return signedIn() && userDoc().role == "superadmin" && userDoc().status == "active";
+    }
+    function isActiveAdmin() {
+      return signedIn() &&
+        (userDoc().role == "admin" || userDoc().role == "superadmin") &&
+        userDoc().status == "active";
+    }
+    function isOwner(ownerId) { return signedIn() && request.auth.uid == ownerId; }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isSuperAdmin();
+      allow create, delete: if isSuperAdmin();
+      allow update: if isSuperAdmin() || (
+        isOwner(userId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(["displayName", "emailNotifications", "updatedAt"])
+      );
+
+      // Legacy subcollection kept read/write-safe for backwards compatibility
+      match /websites/{websiteId} {
+        allow read, create, update, delete: if isOwner(userId) || isSuperAdmin();
+      }
+    }
+
+    match /adminPolicies/{userId} {
+      allow read: if isOwner(userId) || isSuperAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    match /workspaces/{workspaceId} {
+      allow read: if isSuperAdmin() || (isActiveAdmin() && resource.data.ownerId == request.auth.uid);
+      allow create, delete: if isSuperAdmin();
+      allow update: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        resource.data.ownerId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(["name", "settings", "updatedAt"])
+      );
+    }
+
+    match /websites/{websiteId} {
+      allow read: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        resource.data.ownerId == request.auth.uid &&
+        resource.data.workspaceId == userDoc().workspaceId
+      );
+      allow create: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.workspaceId == userDoc().workspaceId
+      );
+      allow update: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        resource.data.ownerId == request.auth.uid &&
+        resource.data.workspaceId == userDoc().workspaceId &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.workspaceId == resource.data.workspaceId
+      );
+      allow delete: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        resource.data.ownerId == request.auth.uid &&
+        resource.data.workspaceId == userDoc().workspaceId
+      );
+    }
+
+    match /media/{mediaId} {
+      allow read: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        resource.data.ownerId == request.auth.uid &&
+        resource.data.workspaceId == userDoc().workspaceId
+      );
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    match /formSubmissions/{submissionId} {
+      allow create: if request.resource.data.websiteId is string
+        && request.resource.data.ownerId is string
+        && request.resource.data.workspaceId is string;
+      allow read, delete: if isSuperAdmin() || (
+        isActiveAdmin() &&
+        resource.data.ownerId == request.auth.uid &&
+        resource.data.workspaceId == userDoc().workspaceId
+      );
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /platformSettings/{settingId} {
+      allow read: if signedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    match /templates/{templateId} {
+      allow read: if signedIn();
+      allow write: if isSuperAdmin();
+    }
+  }
+}
