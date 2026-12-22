@@ -29,7 +29,20 @@ function getNavigationError(error) {
   if (/ERR_TOO_MANY_REDIRECTS/i.test(message)) {
     return "The website redirected too many times. Try its final, public page URL.";
   }
+  if (/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_FAILED/i.test(message)) {
+    return "The browser could not complete the page request. The website or its network may be blocking the importer.";
+  }
   return "The page could not be loaded. It may require sign-in, block automated browsing, or be temporarily unavailable.";
+}
+
+function getDiagnosticCode(error) {
+  const message = String(error?.message || "");
+  const browserCode = message.match(/net::(ERR_[A-Z_]+)/i)?.[1];
+  if (browserCode) return browserCode.toUpperCase();
+  if (/Executable doesn't exist|browserType\.launch/i.test(message)) return "BROWSER_UNAVAILABLE";
+  if (/Target page, context or browser has been closed/i.test(message)) return "BROWSER_CLOSED";
+  if (/TimeoutError|timed out|timeout/i.test(message)) return "NAVIGATION_TIMEOUT";
+  return error?.name === "Error" ? "BROWSER_NAVIGATION_FAILED" : String(error?.name || "UNKNOWN_ERROR").replace(/[^A-Z0-9_]/gi, "").toUpperCase().slice(0, 40);
 }
 
 app.post("/api/analyze", async (req, res) => {
@@ -139,8 +152,9 @@ app.post("/api/analyze", async (req, res) => {
     });
   } catch (error) {
     const message = getNavigationError(error);
-    console.warn("Website analysis failed:", error?.name || "Error", error?.message || "No error details");
-    res.status(502).json({ error: message });
+    const diagnostic = getDiagnosticCode(error);
+    console.warn("Website analysis failed:", diagnostic, error?.message || "No error details");
+    res.status(502).json({ error: message, diagnostic });
   } finally {
     if (browser) await browser.close();
   }
