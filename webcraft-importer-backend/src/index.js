@@ -109,32 +109,6 @@ app.post("/api/analyze", async (req, res) => {
         width: img.naturalWidth || img.width,
         height: img.naturalHeight || img.height
       })).filter(x => x.src && /^https?:/.test(x.src));
-      const seenImages = new Set();
-      const contentElements = [...document.querySelectorAll("h1,h2,h3,p,a,button,img,li")]
-        .slice(0, 120)
-        .map(el => {
-          const tag = el.tagName.toLowerCase();
-          const rect = el.getBoundingClientRect();
-          const computed = getComputedStyle(el);
-          if (computed.display === "none" || computed.visibility === "hidden" || Number(computed.opacity) === 0 || rect.width < 2 || rect.height < 2) return null;
-          if (tag === "img") {
-            const src = el.currentSrc || el.src;
-            if (!src || seenImages.has(src) || rect.width < 24 || rect.height < 24) return null;
-            seenImages.add(src);
-            return { type:"image", text:"", src, alt:el.alt || "", width:Math.round(rect.width), height:Math.round(rect.height), style:{ objectFit:computed.objectFit, borderRadius:computed.borderRadius } };
-          }
-          const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-          if (!text || text.length > 700) return null;
-          if (tag === "li" && el.querySelector("a,button")) return null;
-          if (tag === "a" && el.closest("button")) return null;
-          return {
-            type:/^h[1-3]$/.test(tag) ? "heading" : tag === "p" || tag === "li" ? "paragraph" : "button",
-            tag, text,
-            style:{ fontFamily:computed.fontFamily, fontSize:parseFloat(computed.fontSize) || 16, fontWeight:parseInt(computed.fontWeight, 10) || 400, color:computed.color, backgroundColor:computed.backgroundColor, textAlign:computed.textAlign, lineHeight:computed.lineHeight, borderRadius:computed.borderRadius }
-          };
-        })
-        .filter(Boolean)
-        .slice(0, 80);
       const sections = [...document.querySelectorAll("header,nav,main,section,footer,[role='banner'],[role='main']")]
         .slice(0, 35).map((el, index) => ({
           index,
@@ -159,7 +133,6 @@ app.post("/api/analyze", async (req, res) => {
         pageText: clean(document.body?.innerText).slice(0, 6000),
         headings,
         images,
-        contentElements,
         sections,
         theme: {
           bodyFont: bodyStyle.fontFamily,

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight, Check, Globe, Image as ImageIcon, LoaderCircle, ScanSearch, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { ApiUnavailableError, apiFetch } from "../lib/api";
 import { createWebsite } from "../lib/websites";
 import type { EditorElement } from "../types/editor";
 import type { PlaywrightImportResponse } from "../types/import";
@@ -47,20 +48,29 @@ export default function ImporterApi() {
     setLoading(true);
     setResult(null);
     try {
-      const response = await fetch(`${importerUrl}/api/analyze`, {
-        method: "POST",
-        headers: { "Content-Type":"application/json" },
-        body: JSON.stringify({ url:url.trim(), permissionConfirmed:true }),
-      });
-      const data = await response.json().catch(() => ({ error:"The importer returned an unreadable response." }));
-      if (!response.ok) throw new Error(data.error || "The website could not be analyzed.");
+      let data: PlaywrightImportResponse & { error?: string };
+      try {
+        data = await apiFetch<PlaywrightImportResponse & { error?: string }>("/api/import/playwright", {
+          method: "POST",
+          body: JSON.stringify({ url: url.trim(), permissionConfirmed: true }),
+        });
+      } catch (err) {
+        if (!(err instanceof ApiUnavailableError)) throw err;
+        const response = await fetch(`${importerUrl}/api/analyze`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: url.trim(), permissionConfirmed: true }),
+        }).catch(() => {
+          throw new Error(`Could not connect to the Playwright importer at ${importerUrl}. Start webcraft-importer-backend locally (port 4000) or host it.`);
+        });
+        const direct = await response.json().catch(() => ({ error: "The importer returned an unreadable response." }));
+        if (!response.ok) throw new Error(direct.error || "The website could not be analyzed.");
+        data = direct as PlaywrightImportResponse;
+      }
       if (!data.success || !data.analysis) throw new Error("The importer did not return website analysis data.");
-      setResult(data as PlaywrightImportResponse);
+      setResult(data);
     } catch (reason) {
-      const isNetworkError = reason instanceof TypeError && /fetch|network/i.test(reason.message);
-      setError(isNetworkError
-        ? "Could not reach the local website importer. Start it with `npm run dev:importer` in a terminal, then try again."
-        : reason instanceof Error ? reason.message : "Could not connect to the website importer.");
+      setError(reason instanceof Error ? reason.message : "Could not analyze website.");
     } finally { setLoading(false); }
   }
 
@@ -72,43 +82,27 @@ export default function ImporterApi() {
       const analysis = result.analysis;
       const primaryColor = palette[0]?.color || "#2563eb";
       const elements: EditorElement[] = [];
-      const extracted = analysis.contentElements || [];
-      if (extracted.length) {
-        extracted.forEach((item) => {
-          if (item.type === "image" && item.src) {
-            elements.push(makeElement("image", item.src, {
-              properties:{ alt:item.alt || "Imported image", width:item.width || 0, height:item.height || 0 },
-              styles:{ desktop:{ width:item.width ? `${item.width}px` : "auto", height:"auto", objectFit:(item.style?.objectFit === "contain" ? "contain" : "cover"), borderRadius:parseFloat(item.style?.borderRadius || "0") || 0 }, tablet:{}, mobile:{} },
-            }));
-            return;
-          }
-          if (!item.text) return;
-          const type = item.type === "heading" ? "heading" : item.type === "button" ? "button" : "paragraph";
-          const style = item.style || {};
-          elements.push(makeElement(type, item.text, {
-            styles:{ desktop:{
-              ...(style.fontFamily ? { fontFamily:style.fontFamily } : {}),
-              ...(style.fontSize ? { fontSize:style.fontSize } : {}),
-              ...(style.fontWeight ? { fontWeight:style.fontWeight } : {}),
-              ...(style.color ? { color:style.color } : {}),
-              ...(style.backgroundColor && style.backgroundColor !== "rgba(0, 0, 0, 0)" ? { backgroundColor:style.backgroundColor } : {}),
-              ...(style.textAlign === "center" || style.textAlign === "right" || style.textAlign === "justify" ? { textAlign:style.textAlign } : {}),
-              ...(style.lineHeight ? { lineHeight:style.lineHeight } : {}),
-              ...(style.borderRadius ? { borderRadius:parseFloat(style.borderRadius) || 0 } : {}),
-            }, tablet:{}, mobile:{} },
-          }));
-        });
-      } else {
-        const seenImages = new Set<string>();
-        analysis.headings.slice(0, 1).forEach((heading) => elements.push(makeElement("heading", heading.text)));
-        if (analysis.description) elements.push(makeElement("paragraph", analysis.description));
-        analysis.images.forEach((image) => {
-          if (seenImages.has(image.src)) return;
-          seenImages.add(image.src);
-          elements.push(makeElement("image", image.src, { properties:{ alt:image.alt, width:image.width, height:image.height } }));
-        });
-      }
-      if (!elements.length) elements.push(makeElement("heading", analysis.title));
+
+      elements.push(makeElement("navbar", analysis.title));
+      const heroHeading = analysis.headings.find((heading) => heading.tag === "h1") || analysis.headings[0];
+      elements.push(makeElement("hero", heroHeading?.text || analysis.title));
+      if (analysis.description) elements.push(makeElement("paragraph", analysis.description));
+      elements.push(makeElement("button", "Learn more"));
+
+      const textSections = analysis.sections
+        .filter((section) => /main|section|article|header/i.test(section.tag) && section.text)
+        .slice(0, 5);
+      textSections.forEach((section) => {
+        elements.push(makeElement("section", section.text.slice(0, 500), {
+          styles:{ desktop:{backgroundColor: section.backgroundColor === "rgba(0, 0, 0, 0)" ? "transparent" : section.backgroundColor}, tablet:{}, mobile:{} },
+        }));
+      });
+
+      analysis.images.slice(0, 6).forEach((image) => {
+        elements.push(makeElement("image", image.src, { properties:{ alt:image.alt, width:image.width, height:image.height } }));
+      });
+
+      elements.push(makeElement("footer", `© ${new Date().getFullYear()} ${analysis.title}`));
 
       const website = await createWebsite(user.uid, {
         name: analysis.title,
@@ -131,6 +125,7 @@ export default function ImporterApi() {
           images:analysis.images,
           theme:analysis.theme,
           screenshotCaptured:true,
+          snapshotHtml:result.snapshotHtml || "",
         },
         pages:[{ id:"home", name:"Home", path:"/", blocks:elements, elements }],
       });
