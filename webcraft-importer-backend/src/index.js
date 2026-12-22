@@ -5,18 +5,32 @@ import { assertPublicHttpUrl } from "./urlSafety.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,http://localhost:5174,http://localhost:5175,https://webcraft-pro-cace2.web.app,https://webcraft-pro-cace2.firebaseapp.com";
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173,http://localhost:5174,http://localhost:5175";
 
-app.use((req, res, next) => {
-  if (req.headers["access-control-request-private-network"]) {
-    res.setHeader("Access-Control-Allow-Private-Network", "true");
-  }
-  next();
-});
 app.use(cors({ origin: FRONTEND_ORIGIN.split(",").map(x => x.trim()) }));
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/api/health", (_req, res) => res.json({ ok: true, service: "webcraft-importer" }));
+
+function getNavigationError(error) {
+  const message = String(error?.message || "");
+  if (error?.name === "TimeoutError" || /timed out|timeout/i.test(message)) {
+    return "The website took too long to respond. Try again or use a simpler public page.";
+  }
+  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND|getaddrinfo/i.test(message)) {
+    return "The website domain could not be resolved. Check that the URL is correct and publicly accessible.";
+  }
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(message)) {
+    return "The website refused the connection. Confirm that it is online and accepts public HTTP or HTTPS traffic.";
+  }
+  if (/ERR_CERT|certificate|SSL/i.test(message)) {
+    return "The website has an HTTPS certificate problem and cannot be analyzed safely.";
+  }
+  if (/ERR_TOO_MANY_REDIRECTS/i.test(message)) {
+    return "The website redirected too many times. Try its final, public page URL.";
+  }
+  return "The page could not be loaded. It may require sign-in, block automated browsing, or be temporarily unavailable.";
+}
 
 app.post("/api/analyze", async (req, res) => {
   const { url: rawUrl, permissionConfirmed } = req.body || {};
@@ -49,9 +63,27 @@ app.post("/api/analyze", async (req, res) => {
       }
     });
 
-    await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 25000 });
-    await page.waitForLoadState("networkidle", { timeout: 6000 }).catch(() => {});
+    const navigation = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 25000 });
     await page.waitForTimeout(1200);
+
+    const status = navigation?.status() || 0;
+    if (status === 401 || status === 403) {
+      return res.status(502).json({ error: `The website returned HTTP ${status} (access denied). Use a publicly accessible page; the importer cannot bypass sign-in or access restrictions.` });
+    }
+    if (status === 429) {
+      return res.status(502).json({ error: "The website is temporarily rate-limiting requests. Wait a little and try again." });
+    }
+    if (status >= 400) {
+      return res.status(502).json({ error: `The website returned HTTP ${status}. Check the URL or try a publicly accessible page.` });
+    }
+
+    const accessCheck = await page.evaluate(() => {
+      const text = `${document.title} ${document.body?.innerText || ""}`.slice(0, 4000).toLowerCase();
+      return /verify you are human|checking your browser|captcha|unusual traffic|access denied|enable javascript and cookies to continue/.test(text);
+    });
+    if (accessCheck) {
+      return res.status(502).json({ error: "The website presented an anti-bot or access-verification page. The importer will not bypass it; try a public page that permits automated analysis." });
+    }
 
     const analysis = await page.evaluate(() => {
       const clean = value => (value || "").replace(/\s+/g, " ").trim();
@@ -98,66 +130,16 @@ app.post("/api/analyze", async (req, res) => {
       };
     });
 
-    const snapshotHtml = await page.evaluate(() => {
-      const clone = document.documentElement.cloneNode(true);
-      clone.querySelectorAll("noscript, iframe").forEach(el => el.remove());
-      clone.querySelectorAll("*").forEach(el => {
-        if (el.hasAttribute("src")) {
-          const rawSrc = el.getAttribute("src");
-          if (rawSrc && !rawSrc.startsWith("data:") && !rawSrc.startsWith("blob:")) {
-            try { el.setAttribute("src", new URL(rawSrc, location.href).href); } catch {}
-          }
-        }
-        if (el.tagName === "LINK" && el.hasAttribute("href")) {
-          const rawHref = el.getAttribute("href");
-          if (rawHref) {
-            try { el.setAttribute("href", new URL(rawHref, location.href).href); } catch {}
-          }
-        }
-      });
-
-      const head = clone.querySelector("head") || clone.insertBefore(document.createElement("head"), clone.firstChild);
-      if (!head.querySelector("base")) {
-        const base = document.createElement("base");
-        base.setAttribute("href", location.href);
-        head.prepend(base);
-      }
-
-      const inlinedCss = [];
-      for (const sheet of [...document.styleSheets]) {
-        try {
-          const rules = [...sheet.cssRules].map(r => r.cssText).join("\n");
-          if (rules) inlinedCss.push(rules);
-        } catch {
-          // Cross-origin stylesheet remains linked via <link rel="stylesheet">
-        }
-      }
-      if (inlinedCss.length > 0) {
-        const styleEl = document.createElement("style");
-        styleEl.setAttribute("data-webcraft-inlined", "true");
-        styleEl.textContent = inlinedCss.join("\n");
-        head.appendChild(styleEl);
-      }
-
-      return "<!DOCTYPE html>\n" + clone.outerHTML;
-    });
-
-    const safeSnapshotHtml = typeof snapshotHtml === "string" && snapshotHtml.length <= 750000
-      ? snapshotHtml
-      : "";
-
     const screenshot = await page.screenshot({ type: "jpeg", quality: 65, fullPage: false });
     res.json({
       success: true,
       analysis,
-      snapshotHtml: safeSnapshotHtml,
       screenshotDataUrl: `data:image/jpeg;base64,${screenshot.toString("base64")}`,
       notice: "This is a design reference analysis. It does not copy source code, private content, protected assets, or backend functionality."
     });
   } catch (error) {
-    const message = error?.name === "TimeoutError"
-      ? "The website took too long to respond. Try again or use a simpler public page."
-      : "The page could not be analyzed. It may block automated browsing or require authentication.";
+    const message = getNavigationError(error);
+    console.warn("Website analysis failed:", error?.name || "Error", error?.message || "No error details");
     res.status(502).json({ error: message });
   } finally {
     if (browser) await browser.close();
